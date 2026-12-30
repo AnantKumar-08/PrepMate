@@ -14,6 +14,10 @@ explicit approval)**, **Phase 6 (topic mastery, mock tests, revision center,
 mistake book)**, **Phase 7 (Focus Mode, Notes & Bookmarks)** and
 **Phase 8 (Analytics and AI Study Assistant)**.
 
+Phases 9 to 13 are planned and not built yet. They add a shared free-resource
+library, a focus study page with a topic chatbot, and catalog tools. The plan
+is at the end of the phase sections.
+
 All commands are written for **PowerShell on Windows**. They also work as-is on
 macOS or Linux.
 
@@ -872,6 +876,168 @@ Zod schema in `lib/validation/assistant.js` limits a message to 2000 characters 
 
 - `components/analytics/analytics-view.jsx`, `components/analytics/analytics-charts.jsx` (Recharts)
 - `components/assistant/assistant-view.jsx`
+
+---
+
+## Phase 9 — Shared resource catalog and data model
+
+This phase adds the first shared data: free resources that every signed-in student can see. No page is built in this phase.
+
+### What is built
+
+- **Catalog topic.** A shared topic is keyed by `exam + subject + topic`. The keys are lowercased and trimmed names (for example `cat` / `quantitative-aptitude` / `averages`). The exam comes from `goal.exam_name`; if it is empty, the goal title is used. The resource page shows this key, so the student knows which catalog the list uses.
+- **Two resource types.** `youtube` (a YouTube video) and `notes` (a link to free notes or a PDF). The app stores a link, not a copy of the file.
+- **Series.** Parts of one video topic share a `resource_series` row and have a `part_number`. Parts sort by `part_number`.
+
+### Tables (migration `0007_shared_resources.sql`)
+
+- `resource_topics` — `exam_key`, `exam_name`, `subject_key`, `subject_name`, `topic_key`, `topic_name`. Unique on the three keys. Any signed-in user can create a row (insert only, no edit).
+- `resource_series` — `topic_id`, `title`, `created_by`.
+- `resources` — `topic_id`, `series_id`, `part_number`, `resource_type` (`youtube`, `notes`), `title`, `url`, `youtube_video_id`, `channel_name`, `duration_seconds`, `view_count`, `like_count`, `stats_fetched_at`, `source` (`student`, `catalog`), `added_by`, `status` (`visible`, `hidden`), `report_count`. Unique on `(topic_id, youtube_video_id)` and on `(topic_id, lower(url))`, so the same link cannot be added twice to one topic.
+- `resource_votes` — primary key `(resource_id, user_id)`. One helpful vote per student per resource.
+- `resource_reports` — primary key `(resource_id, user_id)`. One report per student per resource (used in Phase 13).
+
+### Access rules
+
+- Any signed-in user can read `resource_topics`, `resource_series` and `resources` with `status = 'visible'`. This is the first cross-account read in the app.
+- A user can insert a resource only with `added_by = auth.uid()`, and can update or delete only their own rows. Other users cannot edit or delete shared resources.
+- Votes and reports are readable only by their owner. Other students never see who voted.
+- Vote counts and the caller's own vote come from an RPC `list_topic_resources(p_topic_id uuid)`. It runs as `SECURITY DEFINER` with a locked `search_path`, requires a signed-in user, and returns resource rows with `vote_count` and `my_vote`. The `anon` role gets no execute grant.
+
+### Helpers
+
+- `lib/validation/resources.js` — Zod schemas for a resource and a vote.
+- `lib/resources/keys.js` — `catalogKeys(goal, subject, topic)` slug helper.
+- `lib/data/resources.js` — load the catalog list for a user topic and create the catalog topic when it is missing.
+
+### Check
+
+- Apply the migration on a test project. Two accounts with the same goal exam, subject and topic name get the same catalog topic.
+- A signed-in user can read only visible resources and cannot read another user's vote rows.
+
+---
+
+## Phase 10 — Topic resource list, voting and ranking
+
+This phase gives each planner task a route to free resources for its topic, with votes and a ranked list.
+
+### What is built
+
+- **Entry from the daily planner.** A task linked to a topic gets a **Resources** button. It opens `/resources/[topicId]?task=[taskId]`. Without a task id the page still works from the student's topic. The page shows the goal, subject and topic path, the catalog key, and a back link to the planner.
+- **Add a resource.** A form takes a URL, a title and an optional series name and part number. YouTube links are detected from `watch?v=`, `youtu.be/`, `/shorts/` and `/embed/` URLs. Links that are not YouTube are saved as `notes`. A duplicate link in the same topic is rejected with a clear message.
+- **Resource details.** For YouTube links the app reads the title, channel, duration, views and likes. With `YOUTUBE_API_KEY` set it uses the YouTube Data API v3 (server only). Without the key it uses YouTube oEmbed for the title and channel, and leaves the stats empty. The student can edit the title before saving.
+- **Vote.** Each resource has a **Helpful** button and a count. A click votes; a second click removes the vote. The button needs a signed-in student. The list labels the student's own resources as **Your resource** and other student additions as **Added by a student**, with no name.
+- **Ranking** in `lib/resources/rank.js` (pure function, same result on every load):
+  1. Only resources for the catalog topic that matches the student's exam are shown. Resources marked `hidden` are left out.
+  2. Resources with at least one vote come first, sorted by vote count (highest first). Ties use YouTube views, then likes, then newest.
+  3. Resources with no votes come next, sorted by YouTube views, then likes, then newest. If a resource has no YouTube stats, it goes after the ones with stats.
+  4. Series parts stay in part order inside this sort only when they have the same vote result; normally each part ranks on its own.
+- **Filters.** Tabs for All, Videos and Notes. An empty topic shows the add form and a short message.
+
+### Files
+
+- `app/(app)/resources/[topicId]/page.js`
+- `app/actions/resources.js` — add, delete own, vote, remove vote.
+- `lib/youtube/url.js`, `lib/youtube/metadata.js`
+- `lib/resources/rank.js`, `lib/data/resources.js`, `lib/validation/resources.js`
+- `components/resources/resource-list.jsx`, `resource-card.jsx`, `resource-form-modal.jsx`
+
+### Check
+
+- Account A adds a video and notes link. Account B with the same exam, subject and topic sees both, votes for the video, and the video moves above the unvoted notes.
+- With no votes, the YouTube resource with more views comes first.
+- A second vote from the same account does not raise the count. A duplicate link is rejected.
+
+---
+
+## Phase 11 — Focus study page, auto-complete and next part
+
+This phase adds a full-screen study page. It shows only the resource and a few controls, with no app navigation.
+
+### What is built
+
+- **Route.** `/study/[taskId]?resource=[resourceId]` sits outside the `(app)` layout, so the app shell and sidebar are not shown. The page shows the topic name, part label (for example **Part 2 of 4**), a **Back to resources** link, the player or notes viewer, and a **Change resource** link. The task and resource must belong to the signed-in student's topic.
+- **YouTube player.** The page loads the YouTube IFrame API with a script tag; no new package is added. The player fills the page width. A small strip shows the title, channel and part number.
+- **Next part.** When a video ends (player state `ENDED`), the page opens the next visible part of the same series and calls `playVideo`. If the browser blocks the sound autoplay, the next part loads and waits for Play. The last part has no next part.
+- **Notes viewer.** A notes link is shown in a frame. Many sites block frames, so the page always shows an **Open in new tab** button and a notice when the frame does not load. PDF links use the browser PDF viewer. The page has a **Finish studying** button because the app cannot detect reading.
+- **Auto-complete.** When the last part ends, a single video ends, or the student presses **Finish studying** on notes, a server action marks the planner task from the URL as complete. The action checks that the task belongs to the student and does nothing if it is already complete. The action also sets `topic_mastery.last_studied_at` to now.
+- **Why this marks the topic complete.** Topic completion is derived from completed tasks (see section 7). The study page never writes a completion flag to `topics`. After the task is complete, progress, analytics and the revision center show the topic as complete without extra code.
+- **Result screen.** After completion the page shows **Topic complete** with links to the planner and the next open task. Watching again does not complete other tasks.
+
+### Files
+
+- `app/study/[taskId]/page.js`, `app/study/layout.js`
+- `app/actions/study.js` — `completeStudyTask`
+- `lib/data/study-page.js` — task, topic, series and resource loader
+- `components/study/study-view.jsx`, `youtube-player.jsx`, `notes-viewer.jsx`
+
+### Check
+
+- Open a task from the planner, watch a single video to the end: the task is complete, the topic is complete, and the planner and analytics update.
+- A three-part series plays part 1, starts part 2 by itself, and completes the task only when part 3 ends.
+- A notes link with frame blocking shows the notice and the open button; **Finish studying** completes the task.
+
+---
+
+## Phase 12 — Topic doubt chatbot
+
+This phase adds a small chatbot on the study page. It answers questions about the current topic only, and the student can turn it on and off.
+
+### What is built
+
+- **Toggle.** A **Doubt helper** button sits at the top corner of the study page. The on/off choice is saved in the browser per student. When it is off, the panel is closed and no request is sent. When it is on, the panel shows a short chat with suggested questions about the topic (for example "Explain this step again" or "Give me one practice question").
+- **Topic-scoped answers.** The server sends the model only the current topic context: goal exam, subject, topic name, chapter, topic description, current resource title, channel, current part and the playback time in seconds. The system prompt limits the helper to this topic. It tells the model to say plainly when a question is outside the topic and to point the student to the main study assistant. It forbids invented facts, database ids and hidden rules. The context is sent inside data tags, like the Phase 8 assistant.
+- **No transcript in this phase.** The helper does not read the video transcript. It can still explain the topic and the part the student is watching. A transcript can be added later when captions are available.
+- **Chat history.** Kept in the page memory only and cleared on reload. Nothing is saved to the database.
+- **Limits.** Same guards as the Phase 8 assistant: 401 without a session, 400 on bad input, 413 on a body over 100000 bytes, 503 when no AI key is set, 429 when the provider rate-limits. A message is limited to 2000 characters. The panel does not send a request while an answer is loading.
+
+### API route and helpers
+
+- `app/api/study/chat/route.js` — `POST`, checks the session, verifies that the task belongs to the student, loads the topic context, calls the model.
+- `lib/validation/study-chat.js`
+- `lib/data/study-context.js`
+- `lib/ai/topic-tutor.js` — system prompt and `askTopicTutor` (server only), uses `generateText` from the existing provider layer so all four providers work.
+- `components/study/tutor-panel.jsx`
+
+### Check
+
+- Ask a question about the topic: the answer uses the topic name and the current part.
+- Ask about another topic: the helper says it can only help with this topic.
+- Turn the toggle off, then ask a question: no request appears in the network log. Turn it back on: chat works again.
+- With no AI key, the panel shows the setup message and no input box.
+
+---
+
+## Phase 13 — Catalog seeding, reports and docs
+
+This phase fills empty topics and keeps shared resources clean.
+
+### What is built
+
+- **Catalog seeding.** `scripts/discover-resources.mjs` is an operator script that runs with the Supabase service role key and `YOUTUBE_API_KEY`. It reads a list of exam, subject and topic names (from a JSON file or from existing `resource_topics`), searches YouTube Data API v3 for free videos for each topic, and inserts the best matches as `source = 'catalog'`, `status = 'visible'` with their stats. It never uses AI to invent links. Running it again does not add duplicates. The script stops with a clear message when the daily API quota is used.
+- **Reports.** Each resource card gets a **Report** action with four reasons: wrong topic, broken link, not free, other. A student can report a resource once. When three different students report a resource, the status changes to `hidden` through a database function. Hidden resources stay visible to the student who added them with a **Hidden after reports** badge. A student can delete their own hidden resource.
+- **Topic name merging.** When students use different names for the same topic (for example `QA` and `Quantitative Aptitude`), an operator function `merge_resource_topics(from_id, to_id)` moves resources, series and votes to the target catalog topic and deletes the empty row. It runs with the service role only.
+- **Docs.** Add `YOUTUBE_API_KEY` to `.env.example` (server only, no `NEXT_PUBLIC_` prefix) and document it in the AI provider and manual configuration sections. Add the new migration to the migration order. Add the two-account test steps to the test checklist. Add short steps to get a YouTube Data API key from Google Cloud.
+
+### Files
+
+- `scripts/discover-resources.mjs`, `scripts/seed-topics.example.json`
+- `supabase/migrations/0008_resource_reports.sql`
+- `components/resources/resource-report-modal.jsx`, `app/actions/resources.js` (report action)
+- Updates to `SETUP.md` and `.env.example`
+
+### Check
+
+- Seed one topic with the script, then open it as a student: catalog videos appear with YouTube stats and rank by views when there are no votes.
+- Report a resource from three accounts: it hides for other students and stays visible to the owner with the badge.
+- Merge two catalog topics with different names: resources from both are on one list.
+
+### Not in this phase
+
+- No PDF file upload. Students share notes by link.
+- No downvotes and no answer threads on reviews.
+- No admin page. Reports hide automatically and operators use scripts.
+- No transcript-based answers and no notifications.
 
 ---
 
